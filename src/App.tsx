@@ -233,6 +233,40 @@ const getInitialProjectData = (): ProjectData | null => {
   return null
 }
 
+/** Достаёт ProjectData из сырого JSON или серверной обёртки { updatedAt, data }. */
+const unwrapProjectData = (payload: unknown): ProjectData | null => {
+  if (!payload || typeof payload !== 'object') return null
+  const obj = payload as Record<string, unknown>
+
+  if ('data' in obj) {
+    const nested = obj.data
+    if (!nested || typeof nested !== 'object') return null
+    return nested as ProjectData
+  }
+
+  // Экспорт/бэкап без обёртки: есть характерные поля проекта.
+  if ('widthMm' in obj || 'heightMm' in obj || 'segments' in obj || 'profiles' in obj) {
+    return obj as ProjectData
+  }
+
+  return null
+}
+
+const normalizeSegments = (raw: unknown, countHint?: unknown): SegmentType[] => {
+  const count =
+    typeof countHint === 'number' && Number.isFinite(countHint)
+      ? Math.max(1, Math.floor(countHint))
+      : Array.isArray(raw) && raw.length > 0
+        ? raw.length
+        : 1
+
+  const source = Array.isArray(raw) ? raw : []
+  return Array.from({ length: count }, (_, index) => {
+    const value = source[index]
+    return value === 'SL' || value === 'FIX' ? value : 'FIX'
+  })
+}
+
 const getInitialActiveTab = (): ActiveTab => {
   if (typeof window !== 'undefined') {
     const hash = window.location.hash.replace('#', '')
@@ -263,10 +297,18 @@ const todayLocalDate = () => {
 const formatMoney = (value: number) =>
   `${value.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ₽`
 
+const cashLedgerBalance = (entries: CashAdvanceEntry[]) =>
+  entries.reduce(
+    (balance, entry) => balance + (entry.type === 'topup' ? entry.amount : -entry.amount),
+    0,
+  )
+
 const normalizeCashAdvances = (items: unknown): CashAdvanceEntry[] => {
   if (!Array.isArray(items)) return []
   return items
     .map((raw, index) => {
+      // Не ронять load/import на null/примитивах в массиве.
+      if (!raw || typeof raw !== 'object') return null
       const item = raw as Partial<CashAdvanceEntry>
       const type: CashAdvanceEntryType = item.type === 'expense' ? 'expense' : 'topup'
       const amount = Math.max(0, Number(item.amount) || 0)
@@ -288,7 +330,9 @@ const normalizeCashAdvances = (items: unknown): CashAdvanceEntry[] => {
         createdAt,
       }
     })
-    .filter((item) => item.amount > 0 && item.description)
+    // Не отбрасывать сохранённые записи с пустым описанием/нулевой суммой —
+    // иначе правка в UI + reload тихо теряет данные. Мусорные элементы уже отсечены выше.
+    .filter((item): item is CashAdvanceEntry => item !== null)
 }
 
 const normalizeHardware = (items: unknown): HardwareItem[] => {
@@ -1962,14 +2006,15 @@ function App() {
   })
 
   const applyProjectData = (parsed: ProjectData) => {
+    const nextSegments = normalizeSegments(parsed.segments, parsed.segmentsCount)
     setProjectNumber(parsed.projectNumber ?? '')
     setPreparedBy(parsed.preparedBy ?? '')
     setWidthMm(parsed.widthMm)
     setHeightMm(parsed.heightMm)
     setFrameSeries(parsed.frameSeries ?? '65')
     setLeafBottomMode(parsed.leafBottomMode ?? 'standard')
-    setSegmentsCount(Math.max(1, parsed.segmentsCount))
-    setSegments(parsed.segments)
+    setSegmentsCount(nextSegments.length)
+    setSegments(nextSegments)
     setOpeningDirections(parsed.openingDirections ?? ['right', 'right', 'right'])
     setSegmentHeightOffset65Mm(Math.max(0, parsed.segmentHeightOffset65Mm ?? 52))
     setSegmentHeightOffset80Mm(Math.max(0, parsed.segmentHeightOffset80Mm ?? 67))
@@ -2009,17 +2054,20 @@ function App() {
       try {
         const response = await fetch('/api/project')
         if (!response.ok) throw new Error('API error')
-        const payload = (await response.json()) as { data?: ProjectData | null }
-        if (payload.data) {
-          applyProjectData(payload.data)
+        const payload: unknown = await response.json()
+        const project = unwrapProjectData(payload)
+        if (project) {
+          applyProjectData(project)
           setServerSyncStatus('База загружена с сервера')
         } else {
           setServerSyncStatus('На сервере пока нет данных, используется шаблон')
         }
-      } catch {
-        setServerSyncStatus('Ошибка загрузки с сервера, используется шаблон')
-      } finally {
+        // Autosave только после успешного ответа API — иначе шаблон перезапишет базу.
         setServerLoadReady(true)
+      } catch {
+        setServerSyncStatus(
+          'Ошибка загрузки с сервера, используется шаблон (автосохранение отключено)',
+        )
       }
     }
 
@@ -2210,8 +2258,10 @@ function App() {
     const reader = new FileReader()
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result)) as ProjectData
-        applyProjectData(parsed)
+        const parsed: unknown = JSON.parse(String(reader.result))
+        const project = unwrapProjectData(parsed)
+        if (!project) throw new Error('Invalid project JSON')
+        applyProjectData(project)
       } catch {
         alert('Не удалось загрузить JSON проекта')
       }
@@ -2381,25 +2431,37 @@ function App() {
       )
       return
     }
-    if (type === 'expense' && amount > cashLedgerSummary.balance + 1e-9) {
+
+    // Проверку баланса делаем внутри updater — иначе double-click обходит лимит.
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      if (type === 'expense') {
+        const balance = cashLedgerBalance(current)
+        if (amount > balance + 1e-9) {
+          rejectedBalance = balance
+          return current
+        }
+      }
+      return [
+        ...current,
+        {
+          id: `cash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          type,
+          amount,
+          description,
+          date,
+          createdAt: new Date().toISOString(),
+        },
+      ]
+    })
+
+    if (rejectedBalance !== null) {
       showWarning(
-        `Нельзя списать ${formatMoney(amount)}: на руках сейчас ${formatMoney(cashLedgerSummary.balance)}.`,
+        `Нельзя списать ${formatMoney(amount)}: на руках сейчас ${formatMoney(rejectedBalance)}.`,
         'cash-insufficient-balance',
       )
       return
     }
-
-    setCashAdvances((current) => [
-      ...current,
-      {
-        id: `cash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        type,
-        amount,
-        description,
-        date,
-        createdAt: new Date().toISOString(),
-      },
-    ])
 
     if (type === 'topup') {
       setCashTopupAmount('')
@@ -2413,8 +2475,9 @@ function App() {
   }
 
   const updateCashAdvanceEntry = (id: string, patch: Partial<CashAdvanceEntry>) => {
-    setCashAdvances((current) =>
-      current.map((entry) => {
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      const next = current.map((entry) => {
         if (entry.id !== id) return entry
         const nextType: CashAdvanceEntryType =
           patch.type === 'expense' || patch.type === 'topup' ? patch.type : entry.type
@@ -2433,12 +2496,39 @@ function App() {
           description: nextDescription,
           date: nextDate,
         }
-      }),
-    )
+      })
+      const balance = cashLedgerBalance(next)
+      if (balance < -1e-9) {
+        rejectedBalance = cashLedgerBalance(current)
+        return current
+      }
+      return next
+    })
+    if (rejectedBalance !== null) {
+      showWarning(
+        `Нельзя сохранить правку: на руках сейчас ${formatMoney(rejectedBalance)}.`,
+        'cash-insufficient-balance',
+      )
+    }
   }
 
   const deleteCashAdvanceEntry = (id: string) => {
-    setCashAdvances((current) => current.filter((entry) => entry.id !== id))
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      const next = current.filter((entry) => entry.id !== id)
+      const balance = cashLedgerBalance(next)
+      if (balance < -1e-9) {
+        rejectedBalance = cashLedgerBalance(current)
+        return current
+      }
+      return next
+    })
+    if (rejectedBalance !== null) {
+      showWarning(
+        `Нельзя удалить запись: после удаления на руках было бы меньше нуля (сейчас ${formatMoney(rejectedBalance)}).`,
+        'cash-insufficient-balance',
+      )
+    }
   }
 
   const addHardware = () => {
