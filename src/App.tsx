@@ -297,10 +297,18 @@ const todayLocalDate = () => {
 const formatMoney = (value: number) =>
   `${value.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ₽`
 
+const cashLedgerBalance = (entries: CashAdvanceEntry[]) =>
+  entries.reduce(
+    (balance, entry) => balance + (entry.type === 'topup' ? entry.amount : -entry.amount),
+    0,
+  )
+
 const normalizeCashAdvances = (items: unknown): CashAdvanceEntry[] => {
   if (!Array.isArray(items)) return []
   return items
     .map((raw, index) => {
+      // Не ронять load/import на null/примитивах в массиве.
+      if (!raw || typeof raw !== 'object') return null
       const item = raw as Partial<CashAdvanceEntry>
       const type: CashAdvanceEntryType = item.type === 'expense' ? 'expense' : 'topup'
       const amount = Math.max(0, Number(item.amount) || 0)
@@ -322,7 +330,9 @@ const normalizeCashAdvances = (items: unknown): CashAdvanceEntry[] => {
         createdAt,
       }
     })
-    .filter((item) => item.amount > 0 && item.description)
+    // Не отбрасывать сохранённые записи с пустым описанием/нулевой суммой —
+    // иначе правка в UI + reload тихо теряет данные. Мусорные элементы уже отсечены выше.
+    .filter((item): item is CashAdvanceEntry => item !== null)
 }
 
 const normalizeHardware = (items: unknown): HardwareItem[] => {
@@ -2421,25 +2431,37 @@ function App() {
       )
       return
     }
-    if (type === 'expense' && amount > cashLedgerSummary.balance + 1e-9) {
+
+    // Проверку баланса делаем внутри updater — иначе double-click обходит лимит.
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      if (type === 'expense') {
+        const balance = cashLedgerBalance(current)
+        if (amount > balance + 1e-9) {
+          rejectedBalance = balance
+          return current
+        }
+      }
+      return [
+        ...current,
+        {
+          id: `cash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          type,
+          amount,
+          description,
+          date,
+          createdAt: new Date().toISOString(),
+        },
+      ]
+    })
+
+    if (rejectedBalance !== null) {
       showWarning(
-        `Нельзя списать ${formatMoney(amount)}: на руках сейчас ${formatMoney(cashLedgerSummary.balance)}.`,
+        `Нельзя списать ${formatMoney(amount)}: на руках сейчас ${formatMoney(rejectedBalance)}.`,
         'cash-insufficient-balance',
       )
       return
     }
-
-    setCashAdvances((current) => [
-      ...current,
-      {
-        id: `cash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        type,
-        amount,
-        description,
-        date,
-        createdAt: new Date().toISOString(),
-      },
-    ])
 
     if (type === 'topup') {
       setCashTopupAmount('')
@@ -2453,8 +2475,9 @@ function App() {
   }
 
   const updateCashAdvanceEntry = (id: string, patch: Partial<CashAdvanceEntry>) => {
-    setCashAdvances((current) =>
-      current.map((entry) => {
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      const next = current.map((entry) => {
         if (entry.id !== id) return entry
         const nextType: CashAdvanceEntryType =
           patch.type === 'expense' || patch.type === 'topup' ? patch.type : entry.type
@@ -2473,12 +2496,39 @@ function App() {
           description: nextDescription,
           date: nextDate,
         }
-      }),
-    )
+      })
+      const balance = cashLedgerBalance(next)
+      if (balance < -1e-9) {
+        rejectedBalance = cashLedgerBalance(current)
+        return current
+      }
+      return next
+    })
+    if (rejectedBalance !== null) {
+      showWarning(
+        `Нельзя сохранить правку: на руках сейчас ${formatMoney(rejectedBalance)}.`,
+        'cash-insufficient-balance',
+      )
+    }
   }
 
   const deleteCashAdvanceEntry = (id: string) => {
-    setCashAdvances((current) => current.filter((entry) => entry.id !== id))
+    let rejectedBalance: number | null = null
+    setCashAdvances((current) => {
+      const next = current.filter((entry) => entry.id !== id)
+      const balance = cashLedgerBalance(next)
+      if (balance < -1e-9) {
+        rejectedBalance = cashLedgerBalance(current)
+        return current
+      }
+      return next
+    })
+    if (rejectedBalance !== null) {
+      showWarning(
+        `Нельзя удалить запись: после удаления на руках было бы меньше нуля (сейчас ${formatMoney(rejectedBalance)}).`,
+        'cash-insufficient-balance',
+      )
+    }
   }
 
   const addHardware = () => {
