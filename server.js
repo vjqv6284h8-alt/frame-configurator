@@ -96,7 +96,7 @@ app.get('/api/project', async (_req, res) => {
 app.put('/api/project', async (req, res) => {
   try {
     const nextProject = req.body
-    if (!nextProject || typeof nextProject !== 'object') {
+    if (!nextProject || typeof nextProject !== 'object' || Array.isArray(nextProject)) {
       res.status(400).json({ message: 'Тело запроса должно содержать объект проекта' })
       return
     }
